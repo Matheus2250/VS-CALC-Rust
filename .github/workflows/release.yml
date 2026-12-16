@@ -1,0 +1,91 @@
+# Builds the installer and the update packages.
+#   - Push a tag like v0.2.0 (same version as Cargo.toml) to publish a release.
+#   - Run it by hand to only build: the installer is attached to the workflow run.
+# Needs two repository secrets: VS_CALC_SUPABASE_URL and VS_CALC_SUPABASE_KEY (publishable/anon key
+# only, never a secret or service_role key).
+name: Release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+permissions:
+  contents: write
+env:
+  # Keep in step with the velopack version in Cargo.lock.
+  VPK_VERSION: "1.2.161"
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Read and check the version
+        id: version
+        run: |
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") {
+            throw "Tag $env:GITHUB_REF_NAME does not match version $version in Cargo.toml"
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build
+        env:
+          VS_CALC_BUILTIN_SUPABASE_URL: ${{ secrets.VS_CALC_SUPABASE_URL }}
+          VS_CALC_BUILTIN_SUPABASE_KEY: ${{ secrets.VS_CALC_SUPABASE_KEY }}
+          VS_CALC_UPDATE_REPO: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          $key = $env:VS_CALC_BUILTIN_SUPABASE_KEY
+          if (-not $key -or -not $env:VS_CALC_BUILTIN_SUPABASE_URL) {
+            if ($env:GITHUB_REF_TYPE -eq 'tag') { throw 'Set the VS_CALC_SUPABASE_URL and VS_CALC_SUPABASE_KEY secrets first' }
+            Write-Output '::warning::Supabase secrets are not set; this build has no cloud features'
+          } elseif ($key.StartsWith('sb_secret_')) {
+            throw 'VS_CALC_SUPABASE_KEY is a secret key. Use the publishable key.'
+          } elseif ($key.StartsWith('eyJ')) {
+            $payload = $key.Split('.')[1].Replace('-', '+').Replace('_', '/')
+            $payload = $payload.PadRight([math]::Ceiling($payload.Length / 4) * 4, '=')
+            $role = ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($payload)) | ConvertFrom-Json).role
+            if ($role -ne 'anon') { throw 'VS_CALC_SUPABASE_KEY is not the anon key.' }
+          }
+          cargo build --release --locked
+          New-Item -ItemType Directory publish | Out-Null
+          Copy-Item target/release/vs-calc-rust.exe publish/
+
+      - name: Package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          dotnet tool install --global vpk --version $env:VPK_VERSION
+          $repo = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY"
+          if ((gh release list --limit 1 --json tagName | ConvertFrom-Json).Count -gt 0) {
+            # The previous release lets vpk create a small delta update.
+            vpk download github --repoUrl $repo --token $env:GH_TOKEN
+          }
+          vpk pack --packId VSCalc --packTitle "VS Calc" --packAuthors "Matheus Vitorino" `
+            --packVersion ${{ steps.version.outputs.version }} --packDir publish `
+            --mainExe vs-calc-rust.exe --icon assets/icon.ico
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vs-calc-windows
+          path: Releases/
+          if-no-files-found: error
+
+      - name: Publish the release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          vpk upload github --repoUrl "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY" --token $env:GH_TOKEN `
+            --publish --releaseName "VS Calc ${{ steps.version.outputs.version }}" --tag $env:GITHUB_REF_NAME
